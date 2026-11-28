@@ -155,7 +155,7 @@ int stcmp( const string & a, const string & b )
     return strcmp( a.c_str(), b.c_str() );
 } //stcmp
 
-enum AssemblyTarget { x86Win, x64Win, arm64Mac, arm64Win, i8080CPM, arm32Linux, mos6502Apple1, i8086DOS, riscv64, oiOS, m68kCPM };
+enum AssemblyTarget { x86Win, x64Win, arm64Mac, arm64Win, i8080CPM, arm32Linux, mos6502Apple1, i8086DOS, riscv64, oiOS, m68kCPM, i8008Console };
 AssemblyTarget g_AssemblyTarget = x64Win;
 bool g_i386Target686 = true; // true for Pentium 686 cmovX instructions, false for generic 386
 
@@ -404,9 +404,8 @@ string UnescapeBASICString( string & str )
 
 struct Variable
 {
-    Variable( const char * v )
+    Variable( const char * v ) : value( 0 ), name(), dimensions( 0 ), dims(), references( 0 ), mos6502ZeroPage( false )
     {
-        memset( this, 0, sizeof *this );
         assert( strlen( v ) <= 3 );
         strcpy_s( name, _countof( name ), v );
         my_strlwr( name );
@@ -562,6 +561,16 @@ class CFile
         }
 };
 
+static void backslash_to_slash( char * p )
+{
+    while ( *p )
+    {
+        if ( '\\' == *p )
+            *p = '/';
+        p++;
+    }
+} //backslash_to_slash
+
 static void Usage()
 {
     printf( "command line: " );
@@ -586,6 +595,7 @@ static void Usage()
     printf( "                                  o -- Generate OneImage 'oia' compatible assembler code to filename.s\n" );
     printf( "                                  r -- Generate 64-bit RISC-V 64-bit GNU 'as' compatible assembler code to filename.s\n" );
     printf( "                                  x -- Generate 64-bit Windows x64 'ml64' compatible assembler code to filename.asm\n" );
+    printf( "                                  u -- Generate Intel 8008 A08 assembly for ntv8008 (signed 16-bit integers)\n" );
     printf( "                 -d               Generate a dollar sign $ at the end of execution for Apple 1 apps\n" );
 #endif
 #ifdef BA_ENABLE_INTERPRETER_EXECUTION_TIME
@@ -1924,23 +1934,26 @@ __makeinline int EvaluateExpressionOptimized( int & iToken, vector<TokenValue> c
     return value;
 } //EvaluateExpressionOptimized
 
-void PrintNumberWithCommas( char *pchars, long long n )
+void PrintNumberWithCommas( char *pchars, size_t size, long long n )
 {
+    size_t len = strlen( pchars );
+
     if ( n < 0 )
     {
-        sprintf( pchars, "-" );
-        PrintNumberWithCommas( pchars, -n );
+        snprintf( pchars + len, size - len, "-" );
+        PrintNumberWithCommas( pchars, size, -n );
         return;
     }
 
     if ( n < 1000 )
     {
-        sprintf( pchars + strlen( pchars ), "%lld", n );
+        snprintf( pchars + len, size - len, "%lld", n );
         return;
     }
 
-    PrintNumberWithCommas( pchars, n / 1000 );
-    sprintf( pchars + strlen( pchars ), ",%03lld", n % 1000 );
+    PrintNumberWithCommas( pchars, size, n / 1000 );
+    len = strlen( pchars );
+    snprintf( pchars + len, size - len, ",%03lld", n % 1000 );
 } //PrintNumberWithCommas
 
 void ShowLocListing( LineOfCode & loc )
@@ -2440,7 +2453,7 @@ void LoadArm32Label( FILE * fp, const char * reg, const char * labelname )
 void LoadArm32LineNumber( FILE * fp, const char * reg, int linenumber )
 {
     char aclabel[ 100 ];
-    sprintf( aclabel, "line_number_%d", linenumber );
+    snprintf( aclabel, sizeof( aclabel ), "line_number_%d", linenumber );
     LoadArm32Label( fp, reg, aclabel );
 } //LoadArm32LineNumber
 
@@ -4661,8 +4674,16 @@ const char * RemoveExclamations( const char * pc )
     return line;
 } //RemoveExclamations
 
+#include "ba8008.hxx"
+
 void GenerateASM( const char * outputfile, map<string, Variable> & varmap, bool useRegistersInASM )
 {
+    if ( i8008Console == g_AssemblyTarget )
+    {
+        Generate8008( outputfile, varmap );
+        return;
+    }
+
     // some C implemenations don't truncate with "w"
     remove( outputfile );
 
@@ -8104,7 +8125,7 @@ label_no_array_eq_optimization:
                         {
                             fprintf( fp, "    lea      s$%zd$%d, a0\n", l, t + 1 );
                             fprintf( fp, "    move.l   a0, -(a7)\n" );
-                            fprintf( fp, "    lea      strString, a0\n", l, t + 1 );
+                            fprintf( fp, "    lea      strString, a0\n" );
                             fprintf( fp, "    move.l   a0, -(a7)\n" );
                             fprintf( fp, "    jsr      _printf\n" );
                             fprintf( fp, "    add.l    #8, a7\n" );
@@ -10468,7 +10489,7 @@ label_no_array_eq_optimization:
                                 }
                             }
                             else if ( m68kCPM == g_AssemblyTarget )
-                                fprintf( fp, "    cmp.l    #%d, %s\n", vals[ 4 ].value, GenVariableReg( varmap, varname ), vals[ 4 ].value );
+                                fprintf( fp, "    cmp.l    #%d, %s\n", vals[ 4 ].value, GenVariableReg( varmap, varname ) );
                         }
                         else
                         {
@@ -12871,8 +12892,13 @@ label_no_if_optimization:
     }
 
     if ( !g_Quiet )
+    {
+        char asmfile[ 300 ] = {0};
+        strcpy( asmfile, outputfile );
+        backslash_to_slash( asmfile );
         printf( "created assembler file: %s, use registers: %s, expression optimization: %s\n",
-                outputfile, YesNo( useRegistersInASM ), YesNo( g_ExpressionOptimization ) );
+                asmfile, YesNo( useRegistersInASM ), YesNo( g_ExpressionOptimization ) );
+    }
 } //GenerateASM
 
 #endif //BA_ENABLE_COMPILER
@@ -12887,7 +12913,12 @@ void ParseInputFile( const char * inputfile )
     }
 
     if ( !g_Quiet )
-        printf( "parsing input file %s\n", inputfile );
+    {
+        char thefile[ 300 ] = {0};
+        strcpy( thefile, inputfile );
+        backslash_to_slash( thefile );
+        printf( "parsing input file %s\n", thefile );
+    }
 
     long filelen = portable_filelen( fileInput.get() );
     vector<char> input( filelen + 1 );
@@ -13471,7 +13502,7 @@ void InterpretCode( map<string, Variable> & varmap, bool showExecutionTime )
 #endif
                         static char acElap[ 100 ];
                         acElap[ 0 ] = 0;
-                        PrintNumberWithCommas( acElap, duration );
+                        PrintNumberWithCommas( acElap, sizeof( acElap ), duration );
                         printf( "%s ms", acElap );
                         t += 2;
                     }
@@ -13590,10 +13621,10 @@ void InterpretCode( map<string, Variable> & varmap, bool showExecutionTime )
 
                 acTimes[ 0 ] = 0;
                 acDuration[ 0 ] = 0;
-                PrintNumberWithCommas( acTimes, loc.timesExecuted );
+                PrintNumberWithCommas( acTimes, sizeof( acTimes ), loc.timesExecuted );
 
                 long long duration = loc.duration;
-                PrintNumberWithCommas( acDuration, duration );
+                PrintNumberWithCommas( acDuration, sizeof( acDuration ), duration );
 
                 double average = loc.timesExecuted ? ( (double) duration / (double) loc.timesExecuted ) : 0.0;
                 printf( "  %7d  %13s    %15s    %12.3lf", loc.lineNumber, acTimes, acDuration, average );
@@ -13647,7 +13678,9 @@ extern int main( int argc, char *argv[] )
         char c0 = parg[ 0 ];
         char c1 = (char) tolower( parg[ 1 ] );
 
-        if ( '-' == c0 || '/' == c0 )
+        bool slashOption = '/' == c0 && ( 2 == strlen( parg ) ||
+                           ( 4 == strlen( parg ) && 'a' == c1 && ':' == parg[ 2 ] ) );
+        if ( '-' == c0 || slashOption )
         {
             if ( 'a' == c1 )
             {
@@ -13658,6 +13691,8 @@ extern int main( int argc, char *argv[] )
                 char a = (char) tolower( parg[ 3 ] );
                 if ( 'x' == a )
                     g_AssemblyTarget = x64Win;
+                else if ( 'u' == a )
+                    g_AssemblyTarget = i8008Console;
                 else if ( 'm' == a )
                     g_AssemblyTarget = arm64Mac;
                 else if ( '3' == a )
@@ -13708,7 +13743,7 @@ extern int main( int argc, char *argv[] )
         }
         else
         {
-            if ( strlen( argv[1] ) >= _countof( inputfile ) )
+            if ( strlen( argv[i] ) >= _countof( inputfile ) )
                 Usage();
 
             if ( 0 != inputfile[ 0 ] )
